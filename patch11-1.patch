@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+
+./filter-fix.sh \
+  --inputFile "/logs/fix.log" \
+  --outputFile "/logs/extracted.fix" \
+  --startDate "20261216-08:30:00.123" \
+  --endDate "20261216-10:45:00.456" \
+  --startSeqNumber 15000 \
+  --endSeqNumber 25000
+
 #
 # filter-fix.sh - Extracts a sequence of FIX messages from a log file.
 #
