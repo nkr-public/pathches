@@ -1,61 +1,223 @@
-import quickfix.*;
-import quickfix.field.MsgType;
-import java.util.Iterator;
+#!/usr/bin/env bash
+#
+# filter-fix.sh - Extracts a sequence of FIX messages from a log file.
+#
+# Single sequential streaming pass, stopped as soon as the end message is found.
+# Format assumption: one FIX message per line, log prefix allowed.
+#
+# Exit codes:
+#    0  Extraction complete
+#   10  Missing required argument
+#   11  Unknown (or positional) argument
+#   12  Duplicate argument
+#   13  Missing or empty argument value
+#   14  Invalid date format
+#   15  Invalid sequence number
+#   20  Input file not found or not accessible
+#   21  Input and output files are the same
+#   22  Output file not writable
+#   30  Start message not found (output file empty)
+#   31  End message not found (partial output file, kept)
+#   32  Malformed FIX message
+#   33  Missing or empty required tag (35, 34, or 122/52)
+#   40  Read error
+#   41  Write error
 
-public final class FixCopier {
+set -u
+export LC_ALL=C   # byte-wise processing: faster, no encoding issues
 
-    public static Message copier(Message src, DataDictionary ddCible) throws FieldNotFound {
-        String msgType = src.getHeader().getString(MsgType.FIELD);
-        Message dst = new Message();
+readonly REQUIRED_ARGS=(--inputFile --outputFile --startDate --endDate --startSeqNumber --endSeqNumber)
 
-        copierZone(src.getHeader(), dst.getHeader(), ddCible, msgType, Zone.HEADER);
-        copierCorps(src, dst, ddCible, msgType);
-        copierZone(src.getTrailer(), dst.getTrailer(), ddCible, msgType, Zone.TRAILER);
-        return dst;
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  filter-fix.sh --inputFile <path> --outputFile <path>
+                --startDate <date> --endDate <date>
+                --startSeqNumber <integer> --endSeqNumber <integer>
+
+  All arguments are required, in any order.
+  <date>    : YYYYMMDD-HH:MM:SS[.fraction], fraction of 1 to 12 digits
+  <integer> : strictly positive integer, at most 15 digits
+EOF
+}
+
+# fail <code> <message>
+fail() {
+    printf 'Error: %s\n' "$2" >&2
+    exit "$1"
+}
+
+# Argument error: also prints the usage.
+fail_usage() {
+    printf 'Error: %s\n\n' "$2" >&2
+    usage
+    exit "$1"
+}
+
+# validate_date <argument name> <value>
+validate_date() {
+    local re='^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,12})?$'
+    [[ $2 =~ $re ]] ||
+        fail_usage 14 "$1: invalid date format '$2' (expected: YYYYMMDD-HH:MM:SS[.fraction])."
+
+    # 10#: prevents 08 and 09 from being read as octal.
+    local year=$((10#${BASH_REMATCH[1]})) month=$((10#${BASH_REMATCH[2]})) day=$((10#${BASH_REMATCH[3]}))
+    local hour=$((10#${BASH_REMATCH[4]})) min=$((10#${BASH_REMATCH[5]})) sec=$((10#${BASH_REMATCH[6]}))
+    local days=(0 31 28 31 30 31 30 31 31 30 31 30 31)
+    (( (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 )) && days[2]=29
+
+    # sec = 60: leap second, allowed by the FIX UTCTimestamp type.
+    (( month >= 1 && month <= 12 && day >= 1 && day <= days[month] &&
+       hour <= 23 && min <= 59 && sec <= 60 )) ||
+        fail_usage 14 "$1: nonexistent date or time '$2'."
+}
+
+# validate_seq <argument name> <value>
+# 15 digits: limit that guarantees exact numeric comparisons in AWK.
+validate_seq() {
+    [[ $2 =~ ^[0-9]{1,15}$ && $2 =~ [1-9] ]] ||
+        fail_usage 15 "$1: invalid sequence number '$2' (expected: strictly positive integer, at most 15 digits)."
+}
+
+# --- Argument parsing and validation -------------------------------------------
+
+declare -A args=()
+while (( $# > 0 )); do
+    case $1 in
+        --inputFile|--outputFile|--startDate|--endDate|--startSeqNumber|--endSeqNumber) ;;
+        *) fail_usage 11 "unknown argument '$1'." ;;
+    esac
+    [[ -z ${args[$1]+set} ]] || fail_usage 12 "duplicate argument '$1'."
+    # A value starting with "--" is the name of the next argument.
+    [[ $# -ge 2 && -n $2 && $2 != --* ]] || fail_usage 13 "missing or empty value for '$1'."
+    args[$1]=$2
+    shift 2
+done
+
+missing=
+for name in "${REQUIRED_ARGS[@]}"; do
+    [[ -n ${args[$name]+set} ]] || missing+=" $name"
+done
+[[ -z $missing ]] || fail_usage 10 "missing required argument(s):$missing."
+
+validate_date --startDate      "${args[--startDate]}"
+validate_date --endDate        "${args[--endDate]}"
+validate_seq  --startSeqNumber "${args[--startSeqNumber]}"
+validate_seq  --endSeqNumber   "${args[--endSeqNumber]}"
+
+# --- Opening files -------------------------------------------------------------
+
+input=${args[--inputFile]}
+output=${args[--outputFile]}
+
+[[ -e $input ]]   || fail 20 "input file not found: '$input'."
+[[ ! -d $input ]] || fail 20 "input file is a directory: '$input'."
+{ exec 3< "$input"; } 2>/dev/null || fail 20 "input file not readable: '$input'."
+
+# -ef compares inodes: it also detects symbolic and hard links.
+# Must be checked before opening the output file, since opening truncates it.
+[[ ! $input -ef $output ]] || fail 21 "input and output files are the same: '$input'."
+{ exec 4> "$output"; } 2>/dev/null || fail 22 "output file not writable: '$output'."
+
+# --- Filtering -----------------------------------------------------------------
+# Writing is delegated to a single "cat": its exit status tells a write error
+# from a read error, whatever the AWK implementation.
+
+awk -v startDate="${args[--startDate]}" -v endDate="${args[--endDate]}" \
+    -v startSeq="${args[--startSeqNumber]}" -v endSeq="${args[--endSeqNumber]}" '
+BEGIN {
+    SOH = "\001"
+    # The leading SOH and trailing "=" make the lookup exact: 52 cannot be
+    # confused with 152, nor 34 with 134.
+    MSG_TYPE          = SOH "35="
+    MSG_SEQ_NUM       = SOH "34="
+    SENDING_TIME      = SOH "52="
+    ORIG_SENDING_TIME = SOH "122="
+    NEXT_MESSAGE      = SOH "8=FIX"
+
+    startDate = normalize(startDate); startSeq += 0
+    endDate   = normalize(endDate);   endSeq   += 0
+}
+
+# Value of the first occurrence of a tag; "" if the tag is missing or empty.
+function value(key,    pos, rest, len) {
+    pos = index($0, key)
+    if (pos == 0) return ""
+    rest = substr($0, pos + length(key), 48)   # 48: avoids copying the whole message
+    len = index(rest, SOH)
+    return len ? substr(rest, 1, len - 1) : rest
+}
+
+# Strips trailing zeros from the fraction: 08:30:00 and 08:30:00.000 are the
+# same instant. Nothing is truncated: .123 remains different from .123456.
+function normalize(date) {
+    if (index(date, ".")) {
+        sub(/0+$/, "", date)
+        sub(/\.$/, "", date)
     }
+    return date
+}
 
-    private enum Zone { HEADER, TRAILER }
+function abort(code, reason) {
+    printf "Error: line %d: %s\n", NR, reason > "/dev/stderr"
+    status = code
+    exit code
+}
 
-    private static void copierZone(FieldMap src, FieldMap dst, DataDictionary dd,
-                                   String msgType, Zone zone) {
-        Iterator<Field<?>> it = src.iterator();
-        while (it.hasNext()) {
-            Field<?> f = it.next();
-            int tag = f.getTag();
-            boolean ok = (zone == Zone.HEADER) ? dd.isHeaderField(tag) : dd.isTrailerField(tag);
-            if (ok) dst.setString(tag, f.getObject().toString());
-        }
+{
+    # 1. Structure: 8=FIX..., 9=n at the start and 10=nnn at the end of the line.
+    if ($0 !~ /8=FIX[^\001]*\0019=[0-9]+\001/) {
+        if (index($0, SOH) || index($0, "8=FIX"))
+            abort(32, "malformed FIX message (invalid 8=FIX.../9=... header, or separator other than SOH).")
+        next   # log line without a FIX message
     }
+    if (substr($0, length($0) - 8) !~ /\00110=[0-9][0-9][0-9]\001?\r?$/)
+        abort(32, "malformed FIX message (tag 10 missing or invalid at end of line).")
+    if (index($0, NEXT_MESSAGE))
+        abort(32, "several FIX messages on the same line.")
 
-    // Corps du message (ou d'un groupe) : champs simples + groupes répétés
-    private static void copierCorps(FieldMap src, FieldMap dst,
-                                    DataDictionary dd, String msgType) throws FieldNotFound {
-        // Champs simples (on saute les compteurs de groupes, recréés par addGroup)
-        Iterator<Field<?>> it = src.iterator();
-        while (it.hasNext()) {
-            Field<?> f = it.next();
-            int tag = f.getTag();
-            if (src.hasGroup(tag)) continue;
-            if (dd.isMsgField(msgType, tag)) {
-                dst.setString(tag, f.getObject().toString());
-            }
-        }
+    # 2. Skip administrative messages.
+    type = value(MSG_TYPE)
+    if (type == "") abort(33, "required tag 35 (MsgType) missing or empty.")
+    if (type ~ /^[0-5A]$/) next
 
-        // Groupes répétés
-        Iterator<Integer> gi = src.groupKeyIterator();
-        while (gi.hasNext()) {
-            int countTag = gi.next();
-            DataDictionary.GroupInfo info = dd.getGroup(msgType, countTag);
-            if (info == null) continue;                       // groupe inconnu dans la cible
+    # 3. Sequence number and effective date (122 takes precedence over 52).
+    seq = value(MSG_SEQ_NUM)
+    if (seq == "") abort(33, "required tag 34 (MsgSeqNum) missing or empty.")
+    if (seq !~ /^[0-9]+$/) abort(32, "tag 34 (MsgSeqNum) is not numeric.")
 
-            DataDictionary ddGroupe = info.getDataDictionary();
-            int delim = info.getDelimiterField();
+    date = value(index($0, ORIG_SENDING_TIME) ? ORIG_SENDING_TIME : SENDING_TIME)
+    if (date == "") abort(33, "no effective date (tag 122 empty, or tags 122 and 52 both missing or empty).")
+    if (date !~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?$/)
+        abort(32, "invalid effective date format (tag 122 or 52).")
 
-            for (Group gSrc : src.getGroups(countTag)) {
-                Group gDst = new Group(countTag, delim, ddGroupe.getOrderedFields());
-                copierCorps(gSrc, gDst, ddGroupe, msgType);   // récursif (groupes imbriqués)
-                dst.addGroup(gDst);
-            }
-        }
+    # 4. Boundaries. The sequence number is cheaper to compare, so it is tested first.
+    if (!started) {
+        if (seq + 0 != startSeq || normalize(date) != startDate) next
+        started = 1
+    }
+    print
+    if (seq + 0 == endSeq && normalize(date) == endDate) {
+        finished = 1
+        exit 0
     }
 }
+
+END {
+    if (status)    exit status
+    if (!started)  exit 30
+    if (!finished) exit 31
+}
+' <&3 | cat >&4
+codes=("${PIPESTATUS[@]}")
+
+# --- Final status --------------------------------------------------------------
+
+(( codes[1] == 0 )) || fail 41 "failed to write to '$output' (incomplete content)."
+case ${codes[0]} in
+    0)     exit 0 ;;
+    30)    fail 30 "start message not found (date ${args[--startDate]}, sequence ${args[--startSeqNumber]}); '$output' is empty." ;;
+    31)    fail 31 "end message not found (date ${args[--endDate]}, sequence ${args[--endSeqNumber]}); '$output' contains a partial extraction." ;;
+    32|33) fail "${codes[0]}" "processing aborted; '$output' is empty or incomplete." ;;
+    *)     fail 40 "failed to read '$input' (AWK status ${codes[0]}); '$output' is empty or incomplete." ;;
+esac
